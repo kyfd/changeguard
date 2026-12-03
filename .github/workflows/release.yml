@@ -1,7 +1,7 @@
 name: Release
 
 # 触发：推送标准语义版本标签（如 v3.0.1）
-# 产出：changeguard-<version>.tar.gz 升级包和 CycloneDX SBOM，发布到 GitHub Releases
+# 产出：核心升级包、独立 Linux/amd64 Gate CLI、各自的 .sha256 和 CycloneDX SBOM
 #
 # 升级包结构（与 deploy/production/changeguard-core-install.sh 兼容）：
 #   changeguard-<version>.tar.gz
@@ -24,6 +24,8 @@ jobs:
   verify:
     name: Verify and build release
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v4
         with:
@@ -178,18 +180,29 @@ jobs:
           bash deploy/production/build-core-git-release.sh
 
       - name: Package upgrade archive
-        id: archive
         run: |
           RELEASE_ID="${{ steps.version.outputs.release_id }}"
           RELEASE_DIR="${{ runner.temp }}/release"
           PKG_DIR="${{ runner.temp }}/package/${RELEASE_ID}"
-          mkdir -p "$PKG_DIR"
+          mkdir -p "$PKG_DIR" "$RUNNER_TEMP/public-assets"
           cp "$RELEASE_DIR"/{dbguard,SHA256SUMS,release-manifest.json,verification.json,source.bundle,source.tar.gz,modules.txt,module-verify.txt,binary-buildinfo.txt,bundle-verify.txt,build.log} "$PKG_DIR/"
           # 4.0：发布包同时携带 Agent 组件（源码树 + 组件摘要已在 manifest 内）。
           cp -r "$RELEASE_DIR/agent-app" "$PKG_DIR/"
-          tar -czf "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz" -C "${{ runner.temp }}/package" "$RELEASE_ID"
-          sha256sum "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz" > "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz.sha256"
-          echo "archive_sha256=$(awk '{print $1}' "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
+          tar -czf "$RUNNER_TEMP/public-assets/$RELEASE_ID.tar.gz" -C "$RUNNER_TEMP/package" "$RELEASE_ID"
+
+      - name: Build the standalone Gate CLI and write portable checksums
+        id: assets
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_ID: ${{ steps.version.outputs.release_id }}
+          ASSET_VERSION: ${{ steps.version.outputs.asset_version }}
+        run: |
+          assets="$RUNNER_TEMP/public-assets"
+          python3 deploy/production/package-release-assets.py "$RELEASE_TAG" "$assets"
+          buildinfo="$(go version -m "$assets/changeguard-gate-$ASSET_VERSION-linux-amd64")"
+          grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$buildinfo"
+          grep -Fx $'\tbuild\tvcs.modified=false' <<< "$buildinfo"
+          echo "archive_sha256=$(awk '{print $1}' "$assets/$RELEASE_ID.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
 
       - name: Generate release CycloneDX SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -197,15 +210,13 @@ jobs:
           scan-type: fs
           scan-ref: .
           format: cyclonedx
-          output: ${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.cdx.json
+          output: ${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.cdx.json
 
-      - name: Verify release assets
+      - name: Verify the release SBOM
         run: |
           set -euo pipefail
-          test -s "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz"
-          test -s "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz.sha256"
-          test -s "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.cdx.json"
-          python3 - "${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.cdx.json" <<'PY'
+          test -s "${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.cdx.json"
+          python3 - "${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.cdx.json" <<'PY'
           import json
           import sys
 
@@ -217,13 +228,23 @@ jobs:
 
       - name: Verify the packaged release with the production installer
         env:
-          ARCHIVE: ${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz
-          ARCHIVE_SHA256: ${{ steps.archive.outputs.archive_sha256 }}
+          ARCHIVE: ${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.tar.gz
+          ARCHIVE_SHA256: ${{ steps.assets.outputs.archive_sha256 }}
           RELEASE_ID: ${{ steps.version.outputs.release_id }}
         run: |
           # Installs only into runner.temp; never switches a service or current link.
           sudo bash deploy/production/changeguard-core-install.sh \
             "$ARCHIVE" "$ARCHIVE_SHA256" "${{ runner.temp }}/install-check" "$RELEASE_ID"
+
+      - name: Exercise public assets in an offline Linux consumer without Go
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,src=$RUNNER_TEMP/public-assets,dst=/assets,readonly" \
+            --mount "type=bind,src=$PWD/tests/deploy/smoke_release_assets.py,dst=/smoke.py,readonly" \
+            --mount "type=bind,src=$PWD/examples/ci-demo/download-changeguard-gate.sh,dst=/download.sh,readonly" \
+            python:3.12-slim-bookworm python /smoke.py /assets "$RELEASE_TAG" /download.sh
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -233,6 +254,8 @@ jobs:
           body_path: ${{ runner.temp }}/release-notes.md
           fail_on_unmatched_files: true
           files: |
-            ${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz
-            ${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.tar.gz.sha256
-            ${{ runner.temp }}/changeguard-${{ steps.version.outputs.asset_version }}.cdx.json
+            ${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.tar.gz
+            ${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.tar.gz.sha256
+            ${{ runner.temp }}/public-assets/changeguard-gate-${{ steps.version.outputs.asset_version }}-linux-amd64
+            ${{ runner.temp }}/public-assets/changeguard-gate-${{ steps.version.outputs.asset_version }}-linux-amd64.sha256
+            ${{ runner.temp }}/public-assets/${{ steps.version.outputs.release_id }}.cdx.json

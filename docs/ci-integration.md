@@ -2,7 +2,7 @@
 
 CI 必须从实际发布工作区读取文件，按照与服务端相同的规则计算摘要，再使用一次性通行证调用 Gate。不要从页面复制摘要作为流水线输入。
 
-`cmd/changeguard-gate` 提供三个命令：
+Gate CLI 提供三个命令：
 
 ```text
 changeguard-gate digest
@@ -123,25 +123,36 @@ kubectl apply -f deploy/orders.yaml
 
 ## GitLab CI
 
-将 `CHANGEGUARD_URL` 和 `CHANGEGUARD_TOKEN` 配置为 protected/masked 变量，不要在 `set -x` 模式下运行 Gate。
+从 ChangeGuard 的 [`examples/ci-demo/`](../examples/ci-demo/README.md) 复制下列文件到业务仓库相同的 `examples/ci-demo/` 路径。两个示例都不需要 Go、ChangeGuard 源码或自建 Gate 镜像。
 
-```yaml
-variables:
-  CHANGEGUARD_CHANGE_ID: "chg_replace_me"
+| 用途 | 要复制的文件（相对于 `examples/ci-demo/`） |
+| --- | --- |
+| 两种方式都需要 | `download-changeguard-gate.sh`、`.changeguard.application.json`、`deploy/orders.yaml` |
+| [仅部署 Kubernetes](../examples/ci-demo/.gitlab-ci.changeguard.yml) | 再加 `.gitlab-ci.changeguard.yml` |
+| [先迁移再部署 Kubernetes](../examples/ci-demo/.gitlab-ci.joint-release.yml) | 再加 `.gitlab-ci.joint-release.yml`、`.changeguard.migration.json`、`migrations/20260804_add_orders_index.sql`、`migrations/20260804_add_orders_index.down.sql` |
 
-changeguard_gate:
-  stage: deploy
-  image: your-registry/changeguard-gate:1
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  script:
-    - changeguard-gate digest -manifest .changeguard.json
-    - changeguard-gate verify -manifest .changeguard.json -consumer "$CI_PIPELINE_ID"
-    - changeguard-gate consume -manifest .changeguard.json -consumer "$CI_PIPELINE_ID"
-    - kubectl apply -f deploy/orders.yaml
-  environment:
-    name: production
+在业务仓库根目录新增或合并 `.gitlab-ci.yml`，用 `include: [{ local: 'examples/ci-demo/.gitlab-ci.changeguard.yml' }]`；联合发布则把 `local` 改成 `examples/ci-demo/.gitlab-ci.joint-release.yml`。不要同时引入两个示例，它们都定义了 `deploy_orders`。在 `deploy/orders.yaml` 中设置业务实际的镜像、目标与探针；`artifacts[].path` 保持相对清单的 `deploy/orders.yaml`，登记变更单时使用 manifest 中的元数据和实际提交的文件原始字节。
+
+使用受保护的默认分支和 Linux/amd64 runner。单步示例使用带 `linux-amd64` 标签的 shell runner，须预装 Bash、curl、GNU coreutils、kubectl 和可信 CA 证书；联合发布使用支持 Alpine 镜像且允许 `apk add` 的容器 runner，两个作业各自安装这些下载依赖及其所需的 `psql` 或 `kubectl`。为部署设置 HTTPS `CHANGEGUARD_URL`、受保护的 `KUBECONFIG` 文件变量及 `KUBE_CONTEXT`；通行证使用受保护且 masked 的 `CHANGEGUARD_TOKEN`（单步），或 `MIGRATION_PASSPORT` 和 `APPLICATION_PASSPORT`（联合发布）。不要启用 CI 调试跟踪或 `set -x`。可额外配置 `CHANGEGUARD_CHANGE_ID` 以关联系统收到的 Pipeline events；它不是 Gate 凭据。
+
+### 下载与升级（以 v5.1.0 为例）
+
+发布后，从上游 [`kyfd/changeguard` 的 v5.1.0 Release](https://github.com/kyfd/changeguard/releases/tag/v5.1.0) 获取 CLI 与同一版本的校验文件。不要用 `latest`，也不要混用不同版本或来源的二进制和校验文件。校验文件检查内容是否一致，不替代对上游发布来源的核验。
+
+```bash
+set -eu
+download_dir="$(mktemp -d)"
+bash examples/ci-demo/download-changeguard-gate.sh v5.1.0 "$download_dir"
+"$download_dir/changeguard-gate" digest -manifest examples/ci-demo/.changeguard.application.json
 ```
+
+下载脚本固定从 `https://github.com/kyfd/changeguard/releases/download/v5.1.0/` 下载 `changeguard-gate-5-1-0-linux-amd64` 和 `changeguard-gate-5-1-0-linux-amd64.sha256`，校验成功后才把二进制保存为可执行的 `changeguard-gate`。升级 CI 时，在受保护分支中审阅并更新固定的 tag，用新下载目录校验，在隔离环境验证后再上线；不要沿用上个作业缓存的二进制。
+
+服务器和 CLI 独立升级。服务器升级时，从同一 Release 下载 `changeguard-5-1-0.tar.gz` 与 `changeguard-5-1-0.tar.gz.sha256` 放在一个新的下载目录，直接运行 `sha256sum -c changeguard-5-1-0.tar.gz.sha256`。取得可信的摘要后，按[升级手册](../deploy/upgrade/README.md)完成备份和预检。使用同版本运维脚本，传入 `--version 5.1.0`、`--archive-url https://github.com/kyfd/changeguard/releases/download/v5.1.0/changeguard-5-1-0.tar.gz` 和 `--expected-sha256 <可信的64位摘要>`。安装器仍接受同样的归档、SHA-256 和 `changeguard-5-1-0` release ID，无需把 CLI 加入服务器目录。[渐进发布指南](progressive-release.md)描述服务端发布流程，与 CLI 下载分开。
+
+### 模拟接入故事（非实际部署记录）
+
+一个订单仓库按上表复制单步部署文件，并从根目录 `.gitlab-ci.yml` 引入示例。负责人从将要部署的同一提交登记制品原始字节和 manifest 元数据，独立审核人签发短时通行证。无 Go 的 runner 校验固定版本 CLI，计算摘要，向隔离 Gate `verify`，并在 `kubectl apply` 前立即 `consume`。如果下载被截断或校验不匹配，作业在首次执行 CLI 之前退出，既不联系 Gate，也不部署。
 
 ### GitLab 流水线事件
 
@@ -191,7 +202,7 @@ CI 在**实际执行部署、且声明相同 `environment.name` 的作业**中�
 
 部署失败或取消后，先查看详情中的执行结果，再用「创建替代计划」为失败步骤选择同一应用的新变更，保持其他未完成步骤的次序。已成功步骤和原证据会被新计划沿用，无需重跑；即使只剩一个步骤，也可以创建替代计划。新变更仍需审批、签发和从新启动的作业消费 Gate；旧作业迟到的成功事件不能解锁新计划。
 
-参考 [可执行 GitLab CI 示例](../examples/ci-demo/.gitlab-ci.joint-release.yml)及[准备说明](../examples/ci-demo/README.md#联合发布示例)。
+参考 [可执行 GitLab CI 示例](../examples/ci-demo/.gitlab-ci.joint-release.yml)及[准备说明](../examples/ci-demo/README.md#联合发布示例)。两个 `production` 作业各自将 v5.1.0 CLI 下载到新的私有目录并校验，不跨作业共享二进制；`deploy_orders` 在消费前轮询只读 Gate，只有匹配到前置部署证据才继续。
 
 ## Jenkins
 
@@ -308,7 +319,9 @@ POST /api/integrations/operations/webhook
 
 不要对 409 或 410 自动重试部署。网络超时后，同一 `consumer` 可以重试 `consume` 以确认首次结果；HTTP 200 表示该通行证已由当前 consumer 消费，不表示可以再部署一次。不同 `consumer` 收到 `PASSPORT_REPLAY` 时必须停止。
 
-## 构建 CLI
+## 从源码构建 CLI（开发或其他平台）
+
+此节仅适用于开发或非 Linux/amd64 平台，不是上述 GitLab 示例的依赖。
 
 Windows：
 

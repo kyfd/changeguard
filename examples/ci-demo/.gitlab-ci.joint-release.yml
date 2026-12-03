@@ -1,43 +1,39 @@
-# Include from the root .gitlab-ci.yml in this repository. Use deployment
-# credentials only after replacing the illustrative image with your own.
-stages: [build_gate, migrate, deploy]
+# Include from the business repo's root .gitlab-ci.yml (see README.md).
+# Use a protected Linux/amd64 container runner and replace the sample app image.
+stages: [migrate, deploy]
 
 .joint_job:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
 
-build_changeguard_gate:
-  extends: .joint_job
-  stage: build_gate
-  image: golang:1.25-alpine
-  script:
-    - CGO_ENABLED=0 go build -trimpath -o .ci-bin/changeguard-gate ./cmd/changeguard-gate
-  artifacts:
-    paths: [.ci-bin/changeguard-gate]
-    expire_in: 1 hour
-
 migrate_orders:
   extends: .joint_job
   stage: migrate
   image: alpine:3.22
-  dependencies: [build_changeguard_gate]
   environment: { name: production }
+  before_script:
+    - apk add --no-cache bash curl coreutils ca-certificates postgresql-client
+    - &download_gate |
+      set -eu
+      gate_dir="$(mktemp -d)"
+      trap 'rm -f -- "$gate_dir/changeguard-gate" "$gate_dir"/changeguard-gate-*; rmdir -- "$gate_dir"' EXIT
+      bash examples/ci-demo/download-changeguard-gate.sh v5.1.0 "$gate_dir"
   script:
-    - apk add --no-cache ca-certificates postgresql-client
     - ': "${PGHOST:?configure PGHOST}" "${PGDATABASE:?configure PGDATABASE}" "${PGUSER:?configure PGUSER}"'
     - export PGSSLMODE=verify-full
     - export CHANGEGUARD_TOKEN="$MIGRATION_PASSPORT"
-    - .ci-bin/changeguard-gate consume -gitlab-job -manifest examples/ci-demo/.changeguard.migration.json
+    - '"$gate_dir/changeguard-gate" consume -gitlab-job -manifest examples/ci-demo/.changeguard.migration.json'
     - psql -X -v ON_ERROR_STOP=1 -f examples/ci-demo/migrations/20260804_add_orders_index.sql
 
 deploy_orders:
   extends: .joint_job
   stage: deploy
   image: alpine:3.22
-  dependencies: [build_changeguard_gate]
   environment: { name: production }
+  before_script:
+    - apk add --no-cache bash curl coreutils ca-certificates kubectl
+    - *download_gate
   script:
-    - apk add --no-cache ca-certificates kubectl
     - ': "${KUBECONFIG:?configure KUBECONFIG}" "${KUBE_CONTEXT:?configure KUBE_CONTEXT}"'
     - export CHANGEGUARD_TOKEN="$APPLICATION_PASSPORT"
     - |
@@ -45,7 +41,7 @@ deploy_orders:
       # to have arrived. Poll read-only Gate; never deploy on a timeout.
       manifest=examples/ci-demo/.changeguard.application.json
       for attempt in $(seq 1 24); do
-        if gate_result=$(.ci-bin/changeguard-gate verify -manifest "$manifest" 2>&1); then
+        if gate_result=$("$gate_dir/changeguard-gate" verify -manifest "$manifest" 2>&1); then
           break
         fi
         case "$gate_result" in
@@ -58,6 +54,6 @@ deploy_orders:
         fi
         sleep 5
       done
-      .ci-bin/changeguard-gate consume -gitlab-job -manifest "$manifest"
+      "$gate_dir/changeguard-gate" consume -gitlab-job -manifest "$manifest"
     - kubectl --context "$KUBE_CONTEXT" apply -f examples/ci-demo/deploy/orders.yaml
     - kubectl --context "$KUBE_CONTEXT" rollout status -n production deployment/orders --timeout=5m
