@@ -244,15 +244,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Build only the CLI, from a clean checkout, and fail closed on any
+          # mismatch before a tag can publish it.
+          test -z "$(git status --porcelain)" || { echo "::error::Gate build requires a clean checkout"; exit 1; }
           assets="$RUNNER_TEMP/gate-provenance"
           mkdir -p "$assets"
-          python3 deploy/production/package-release-assets.py v5.1.0 "$assets" "$RUNNER_TEMP/cli-only-server.tar.gz"
+          python3 deploy/production/package-release-assets.py v5.1.0 "$assets" --cli-only
           cli="$assets/changeguard-gate-5-1-0-linux-amd64"
           buildinfo="$(go version -m "$cli")"
           grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$buildinfo"
           grep -Fx $'\tbuild\tvcs.modified=false' <<< "$buildinfo"
           grep -Fx "$(awk '{print $1}' "$cli.sha256")  $(basename "$cli")" "$cli.sha256"
-
   e2e:
     name: e2e
     runs-on: ubuntu-24.04

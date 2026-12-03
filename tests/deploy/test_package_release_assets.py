@@ -13,8 +13,7 @@ SPEC.loader.exec_module(ASSETS)
 
 
 class PackageReleaseAssetsTest(unittest.TestCase):
-    def test_cli_only_mode_requires_an_explicit_server_archive(self):
-        """The PR provenance job builds the CLI alone and still fails closed without proof."""
+    def test_server_mode_fails_closed_and_cli_only_still_hashes_the_binary(self):
         result = ASSETS.subprocess.CompletedProcess(args=[], returncode=0)
 
         def build(command, **_):
@@ -26,9 +25,9 @@ class PackageReleaseAssetsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as missing:
                     ASSETS.main("v5.1.0", directory)
                 self.assertIn("missing or empty server archive", str(missing.exception))
-                server = Path(directory) / "cli-only-server.tar.gz"
-                server.write_bytes(b"server")
-                ASSETS.main("v5.1.0", directory, str(server))
+                # The PR provenance job builds only the CLI; it must not require
+                # a server archive, while still producing a portable checksum.
+                ASSETS.main("v5.1.0", directory, None, True)
             gate = Path(directory) / "changeguard-gate-5-1-0-linux-amd64"
             self.assertEqual(gate.read_bytes(), b"cli")
             digest = ASSETS.hashlib.sha256(b"cli").hexdigest()
