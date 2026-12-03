@@ -120,6 +120,9 @@ func (s *Server) handleGitLabWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	received := time.Now().UTC()
 	if integration.IsGitLabDeployment(r.Header) {
+		if s.gitLabWebhookNow != nil {
+			received = s.gitLabWebhookNow().UTC()
+		}
 		s.handleGitLabDeployment(w, r, body, received)
 		return
 	}

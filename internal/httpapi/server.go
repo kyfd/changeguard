@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kyfd/changeguard/internal/agent"
@@ -30,14 +31,19 @@ import (
 var webAssets embed.FS
 
 type Server struct {
-	service       *service.Service
-	auth          *auth.Manager
-	logger        *log.Logger
-	metrics       *observability.Metrics
-	collectors    []MetricsCollector
-	integrations  integration.Config
-	gitLabRelease *integration.GitLabReleaseClient
-	handler       http.Handler
+	service          *service.Service
+	auth             *auth.Manager
+	logger           *log.Logger
+	metrics          *observability.Metrics
+	collectors       []MetricsCollector
+	integrations     integration.Config
+	gitLabRelease    *integration.GitLabReleaseClient
+	rolloutMetrics   *integration.PrometheusRolloutClient
+	rolloutInterval  time.Duration
+	rolloutStart     sync.Once
+	rolloutDone      chan struct{}
+	gitLabWebhookNow func() time.Time // nil in production; deterministic clock in HTTP tests
+	handler          http.Handler
 	// store 与 analyzer 由 New 从 collectors 里识别出来。它们同时也是
 	// MetricsCollector，但这里需要具体类型：模型接入配置写在 store 上，
 	// 而 Agent 运行时的按企业解析器需要读回同一份数据。
@@ -63,6 +69,18 @@ func New(svc *service.Service, authManager *auth.Manager, logger *log.Logger, co
 	server.gitLabRelease, releaseConfigErr = integration.NewGitLabReleaseClient(server.integrations, nil)
 	if releaseConfigErr != nil {
 		logger.Print("joint release GitLab configuration is invalid; deployment evidence is disabled")
+	}
+	server.rolloutMetrics, releaseConfigErr = integration.PrometheusRolloutFromEnvironment(server.gitLabRelease.Source().OrganizationID)
+	if releaseConfigErr != nil {
+		logger.Print("渐进式发布的 Prometheus 配置无效，已停用观测拉取")
+	}
+	server.rolloutInterval = 10 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("CHANGEGUARD_ROLLOUT_POLL_INTERVAL")); server.rolloutMetrics != nil && raw != "" {
+		if interval, err := time.ParseDuration(raw); err == nil && interval >= time.Second && interval <= 30*time.Second {
+			server.rolloutInterval = interval
+		} else {
+			logger.Print("CHANGEGUARD_ROLLOUT_POLL_INTERVAL 须为 1s 至 30s，已使用默认值 10s")
+		}
 	}
 	for _, collector := range collectors {
 		switch typed := collector.(type) {
@@ -90,6 +108,26 @@ func New(svc *service.Service, authManager *auth.Manager, logger *log.Logger, co
 	}
 	server.handler = securityHeaders(server.routes())
 	return server
+}
+
+// StartRolloutObservation shares the server's configured trusted reader with
+// manual refresh. The returned channel closes before callers tear down storage.
+func (s *Server) StartRolloutObservation(ctx context.Context) <-chan struct{} {
+	s.rolloutStart.Do(func() {
+		s.rolloutDone = make(chan struct{})
+		if s.rolloutMetrics == nil {
+			close(s.rolloutDone)
+			return
+		}
+		s.logger.Printf("渐进式发布自动观测已启用，轮询间隔 %s", s.rolloutInterval)
+		go func() {
+			defer close(s.rolloutDone)
+			s.service.RunRolloutObservation(ctx, s.gitLabRelease.Source().OrganizationID, s.rolloutMetrics, s.rolloutInterval, func(err error) {
+				s.logger.Printf("渐进式发布自动观测存储操作失败：%v", err)
+			})
+		}()
+	})
+	return s.rolloutDone
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +191,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/changes/", s.handleChange)
 	mux.HandleFunc("/api/joint-releases", s.handleJointReleases)
 	mux.HandleFunc("/api/joint-releases/{id}", s.handleJointRelease)
+	mux.HandleFunc("/api/joint-releases/{id}/rollout", s.handleRolloutAction)
 	mux.HandleFunc("/api/passports", s.handlePassports)
 	mux.HandleFunc("/api/conflicts", s.handleConflicts)
 	mux.HandleFunc("/api/gate/verify", s.handleGateVerify)

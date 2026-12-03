@@ -78,8 +78,10 @@ func main() {
 	if err != nil {
 		logger.Fatalf("invalid HTTP listener configuration: %v", err)
 	}
+	handler := httpapi.New(app, authManager, logger, analyzer, data)
+	observationDone := handler.StartRolloutObservation(ctx)
 	server := &http.Server{
-		Addr: address, Handler: httpapi.New(app, authManager, logger, analyzer, data),
+		Addr: address, Handler: handler,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 		WriteTimeout:   60 * time.Second, IdleTimeout: 90 * time.Second,
@@ -97,6 +99,7 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Printf("优雅退出失败: %v", err)
 	}
+	<-observationDone
 }
 
 func listenAddressFromEnvironment() (string, error) {

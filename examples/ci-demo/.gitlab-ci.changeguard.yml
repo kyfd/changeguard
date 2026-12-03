@@ -1,27 +1,28 @@
-stages:
-  - gate
-  - deploy
-
-variables:
-  # Configure both as protected/masked project variables.
-  CHANGEGUARD_URL: "https://changeguard.example.com"
-  CHANGEGUARD_MANIFEST: "examples/ci-demo/.changeguard.json"
-
-changeguard_gate:
-  stage: gate
-  image: your-registry/changeguard-gate:1
-  rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  script:
-    - changeguard-gate digest -manifest "$CHANGEGUARD_MANIFEST"
-    - changeguard-gate verify -manifest "$CHANGEGUARD_MANIFEST" -consumer "$CI_PIPELINE_ID"
-    - changeguard-gate consume -manifest "$CHANGEGUARD_MANIFEST" -consumer "$CI_PIPELINE_ID"
-  environment:
-    name: production
+stages: [deploy]
 
 deploy_orders:
   stage: deploy
-  needs: [changeguard_gate]
-  image: bitnami/kubectl:1.31
+  # Protected Linux/amd64 shell runner with bash, curl, coreutils and kubectl.
+  tags: [linux-amd64]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
   script:
-    - kubectl apply -f examples/ci-demo/deploy/orders.yaml
+    - |
+      set -eu
+      : "${CHANGEGUARD_URL:?Set the protected ChangeGuard HTTPS URL}"
+      : "${CHANGEGUARD_TOKEN:?Set the protected, masked passport}"
+      : "${KUBE_CONTEXT:?Set the approved Kubernetes context}"
+      case "$CHANGEGUARD_URL" in
+        https://*) ;;
+        *) echo 'CHANGEGUARD_URL must use HTTPS' >&2; exit 1 ;;
+      esac
+      gate_dir="$(mktemp -d)"
+      trap 'rm -f -- "$gate_dir/changeguard-gate" "$gate_dir"/changeguard-gate-*; rmdir -- "$gate_dir"' EXIT
+      bash examples/ci-demo/download-changeguard-gate.sh v5.1.0 "$gate_dir"
+      manifest=examples/ci-demo/.changeguard.application.json
+      "$gate_dir/changeguard-gate" digest -manifest "$manifest"
+      "$gate_dir/changeguard-gate" verify -manifest "$manifest" -consumer "$CI_JOB_ID"
+      "$gate_dir/changeguard-gate" consume -manifest "$manifest" -consumer "$CI_JOB_ID"
+      kubectl --context "$KUBE_CONTEXT" apply -f examples/ci-demo/deploy/orders.yaml
+  environment:
+    name: production

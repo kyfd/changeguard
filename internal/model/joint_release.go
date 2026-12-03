@@ -11,15 +11,16 @@ const (
 
 // JointRelease is separate from the rollout instructions on a single change.
 type JointRelease struct {
-	ID             string             `json:"id"`
-	OrganizationID string             `json:"organization_id"`
-	Name           string             `json:"name"`
-	Environment    string             `json:"environment"`
-	CreatedBy      string             `json:"created_by"`
-	CreatedAt      time.Time          `json:"created_at"`
-	Supersedes     string             `json:"supersedes,omitempty"`
-	SupersededBy   string             `json:"superseded_by,omitempty"`
-	Steps          []JointReleaseStep `json:"steps"`
+	ID             string              `json:"id"`
+	OrganizationID string              `json:"organization_id"`
+	Name           string              `json:"name"`
+	Environment    string              `json:"environment"`
+	CreatedBy      string              `json:"created_by"`
+	CreatedAt      time.Time           `json:"created_at"`
+	Supersedes     string              `json:"supersedes,omitempty"`
+	SupersededBy   string              `json:"superseded_by,omitempty"`
+	Steps          []JointReleaseStep  `json:"steps"`
+	Progressive    *ProgressiveRelease `json:"progressive,omitempty"`
 }
 
 type JointReleaseInput struct {
@@ -27,6 +28,7 @@ type JointReleaseInput struct {
 	Environment string           `json:"environment"`
 	Supersedes  string           `json:"supersedes,omitempty"`
 	Steps       []ReleaseStepPin `json:"steps"`
+	Progressive *RolloutPolicy   `json:"progressive,omitempty"`
 }
 
 type ReleaseStepPin struct {
@@ -40,14 +42,15 @@ type ReleaseStepPin struct {
 
 type JointReleaseStep struct {
 	ReleaseStepPin
-	InheritedFrom string              `json:"inherited_from,omitempty"`
-	Title         string              `json:"title"`
-	ApplicationID string              `json:"application_id"`
-	CommitSHA     string              `json:"commit_sha"`
-	Source        string              `json:"gitlab_source"`
-	ProjectURL    string              `json:"gitlab_project_url"`
-	Consumption   *ReleaseConsumption `json:"consumption,omitempty"`
-	Deployment    *GitLabDeployment   `json:"deployment,omitempty"`
+	InheritedFrom string               `json:"inherited_from,omitempty"`
+	Title         string               `json:"title"`
+	ApplicationID string               `json:"application_id"`
+	CommitSHA     string               `json:"commit_sha"`
+	Source        string               `json:"gitlab_source"`
+	ProjectURL    string               `json:"gitlab_project_url"`
+	Consumption   *ReleaseConsumption  `json:"consumption,omitempty"`
+	Deployment    *GitLabDeployment    `json:"deployment,omitempty"`
+	Observations  []RolloutObservation `json:"observations,omitempty"`
 }
 
 type ReleaseConsumption struct {
@@ -88,8 +91,9 @@ type ReleaseSource struct {
 
 type JointReleaseView struct {
 	JointRelease
-	Status   string              `json:"status"`
-	Timeline []ReleaseStepStatus `json:"timeline"`
+	Status         string              `json:"status"`
+	Timeline       []ReleaseStepStatus `json:"timeline"`
+	RolloutActions []string            `json:"rollout_actions,omitempty"`
 }
 
 type ReleaseStepStatus struct {
