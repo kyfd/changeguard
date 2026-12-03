@@ -48,7 +48,7 @@ func seedJointRelease(t *testing.T, data *Store, label string, count int) jointR
 		c.CheckRun = &model.CheckRun{Status: "PASSED", ArtifactSHA256: c.ArtifactSHA256, RuleSetVersion: rules}
 		p := model.Passport{ID: NewID("pass_"), OrganizationID: c.OrganizationID, ChangeID: id, Environment: c.Environment,
 			ArtifactSHA256: c.ArtifactSHA256, ArtifactVersion: 1, RuleSetVersion: rules, ApproverID: c.ReviewerID,
-			Status: model.PassportActive, TokenSHA256: changegate.SHA256(id + "token"), IssuedAt: now, ExpiresAt: now.Add(time.Minute * 10)}
+			Status: model.PassportActive, TokenSHA256: changegate.SHA256(id + "token"), IssuedAt: now, ExpiresAt: now.Add(30 * time.Minute)}
 		if err := data.CreateChange(c, releaseTestAudit(p)); err != nil {
 			t.Fatal(err)
 		}
@@ -587,6 +587,16 @@ func TestPostgresJointReleaseMultiInstance(t *testing.T) {
 	})
 	exerciseJointMembershipRace(t, first, second)
 	exerciseCrossOrganizationJobRace(t, first, second)
+	t.Run("progressive_recovery_and_atomic_gate", func(t *testing.T) {
+		p1, p2 := open(), open()
+		defer p1.Close()
+		defer p2.Close()
+		exerciseProgressiveStore(t, p1, p2, func() *Store {
+			s := open()
+			t.Cleanup(func() { s.Close() })
+			return s
+		})
+	})
 	var restarted *Store
 	defer func() {
 		if restarted != nil {

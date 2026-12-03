@@ -25,14 +25,25 @@ func (s *Server) handleJointReleases(w http.ResponseWriter, r *http.Request) {
 		if items == nil {
 			items = []model.JointReleaseView{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		actor, err := s.service.ActorFor(actorID(r))
+		if err != nil {
+			writeJointReleaseError(w, store.ErrReleasePermission)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "progressive_metrics": s.rolloutMetrics.Metrics(actor.OrganizationID)})
 	case http.MethodPost:
 		var input model.JointReleaseInput
 		if err := decodeJSON(r, &input); err != nil {
 			writeCodedError(w, http.StatusBadRequest, "RELEASE_INPUT", "联合发布请求格式不正确")
 			return
 		}
-		plan, err := s.service.CreateJointRelease(actorID(r), input, s.gitLabRelease.Source())
+		var plan model.JointReleaseView
+		var err error
+		if input.Progressive != nil {
+			plan, err = s.service.CreateProgressiveRelease(actorID(r), input, s.gitLabRelease.Source(), s.rolloutMetrics)
+		} else {
+			plan, err = s.service.CreateJointRelease(actorID(r), input, s.gitLabRelease.Source())
+		}
 		if err != nil {
 			writeJointReleaseError(w, err)
 			return
@@ -43,6 +54,29 @@ func (s *Server) handleJointReleases(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST")
 		methodNotAllowed(w)
 	}
+}
+
+func (s *Server) handleRolloutAction(w http.ResponseWriter, r *http.Request) {
+	if !s.auth.Enabled() {
+		writeCodedError(w, http.StatusServiceUnavailable, "SESSION_AUTH_REQUIRED", "渐进式发布需要启用会话认证")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		methodNotAllowed(w)
+		return
+	}
+	var input model.RolloutActionInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeCodedError(w, http.StatusBadRequest, "RELEASE_INPUT", "渐进式发布操作请求格式不正确")
+		return
+	}
+	view, err := s.service.OperateRollout(r.Context(), actorID(r), r.PathValue("id"), input, s.rolloutMetrics)
+	if err != nil {
+		writeJointReleaseError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handleJointRelease(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +103,10 @@ func (s *Server) handleJointRelease(w http.ResponseWriter, r *http.Request) {
 
 func writeJointReleaseError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, integration.ErrPrometheusWaiting):
+		writeCodedError(w, http.StatusConflict, "OBSERVATION_WAITING", err.Error())
+	case errors.Is(err, integration.ErrPrometheusUnavailable):
+		writeCodedError(w, http.StatusServiceUnavailable, "OBSERVATION_UNAVAILABLE", err.Error())
 	case errors.Is(err, store.ErrReleasePermission):
 		writeCodedError(w, http.StatusForbidden, "RELEASE_PERMISSION", err.Error())
 	case errors.Is(err, store.ErrReleaseInput):

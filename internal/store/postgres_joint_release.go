@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/kyfd/changeguard/internal/model"
@@ -204,7 +205,7 @@ func (b *postgresBackend) createJointRelease(ctx context.Context, actorID, org s
 	if err = tx.Commit(ctx); err != nil {
 		return empty, err
 	}
-	return snapshot.view(plan), nil
+	return snapshot.viewFor(actorID, plan, time.Now().UTC()), nil
 }
 
 func (b *postgresBackend) jointReleasesFor(ctx context.Context, actorID, org, id string) ([]model.JointReleaseView, error) {
@@ -229,7 +230,60 @@ func (b *postgresBackend) jointReleasesFor(ctx context.Context, actorID, org, id
 	if err != nil {
 		return nil, err
 	}
-	return (releaseSnapshot{data: data, plans: plans}).visible(actorID, org, id)
+	return (releaseSnapshot{data: data, plans: plans}).visible(actorID, org, id, time.Now().UTC())
+}
+
+func (b *postgresBackend) rolloutTransition(ctx context.Context, actor, org, id string, mutation rolloutMutation, clock func() time.Time) (model.JointReleaseView, model.RolloutObservationQuery, error) {
+	var empty model.JointReleaseView
+	var query model.RolloutObservationQuery
+	tx, err := b.pool.Begin(ctx)
+	if err != nil {
+		return empty, query, err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockReleaseSettings(ctx, tx); err != nil {
+		return empty, query, err
+	}
+	if err := lockReleaseOrganization(ctx, tx, org); err != nil {
+		return empty, query, err
+	}
+	plans, err := releasePlansTx(ctx, tx, org, id)
+	if err != nil {
+		return empty, query, err
+	}
+	if len(plans) != 1 {
+		return empty, query, ErrNotFound
+	}
+	data, err := releaseAccessData(ctx, tx, org)
+	if err != nil {
+		return empty, query, err
+	}
+	data.Changes, err = releaseChangesTx(ctx, tx, org, releaseChangeIDs(plans...), releaseChangeShare)
+	if err != nil {
+		return empty, query, err
+	}
+	r := releaseSnapshot{data: data, plans: plans}
+	now := clock().UTC()
+	plan, query, err := r.rolloutTransition(actor, plans[0], mutation, now)
+	if err != nil || plan.ID == "" {
+		return empty, query, err
+	}
+	if !mutation.automatic {
+		r.data.Policies, err = b.loadOrgPoliciesTx(ctx, tx, org)
+		if err != nil {
+			return empty, query, err
+		}
+	}
+	if err := updateReleaseTx(ctx, tx, plan); err != nil {
+		return empty, query, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return empty, query, err
+	}
+	if mutation.automatic {
+		return empty, query, nil // the worker never needs a user view
+	}
+	return r.viewFor(actor, plan, now), query, nil
 }
 
 func postgresReleaseMembership(ctx context.Context, tx pgx.Tx, org, change string) (model.JointRelease, int, error) {

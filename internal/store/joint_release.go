@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,7 +44,7 @@ func (s *Store) CreateJointRelease(actorID, org string, input model.JointRelease
 		s.data.JointReleases = before
 		return model.JointReleaseView{}, err
 	}
-	return snapshot.view(cloneRelease(plan)), nil
+	return snapshot.viewFor(actorID, cloneRelease(plan), s.clock().UTC()), nil
 }
 
 func (s *Store) JointReleasesFor(actorID, org, id string) ([]model.JointReleaseView, error) {
@@ -54,7 +55,7 @@ func (s *Store) JointReleasesFor(actorID, org, id string) ([]model.JointReleaseV
 		defer cancel()
 		return backend.jointReleasesFor(ctx, actorID, org, id)
 	}
-	return (releaseSnapshot{data: s.data, plans: s.data.JointReleases}).visible(actorID, org, id)
+	return (releaseSnapshot{data: s.data, plans: s.data.JointReleases}).visible(actorID, org, id, s.clock().UTC())
 }
 
 func (s *Store) RecordGitLabDeployment(event model.GitLabDeployment) (bool, error) {
@@ -155,6 +156,9 @@ func (r releaseSnapshot) change(org, id string) model.ChangeRequest {
 }
 
 func (r releaseSnapshot) user(org, id string) (model.User, error) {
+	if id == model.RolloutSystemActor {
+		return model.User{}, ErrReleasePermission
+	}
 	for _, user := range r.data.Users {
 		if user.ID == id && user.OrganizationID == org && user.Active {
 			return user, nil
@@ -205,7 +209,7 @@ func (r releaseSnapshot) canPlan(user model.User, plan model.JointRelease, revie
 	return true
 }
 
-func (r releaseSnapshot) visible(actorID, org, id string) ([]model.JointReleaseView, error) {
+func (r releaseSnapshot) visible(actorID, org, id string, now time.Time) ([]model.JointReleaseView, error) {
 	actor, err := r.user(org, actorID)
 	if err != nil {
 		return nil, err
@@ -216,7 +220,7 @@ func (r releaseSnapshot) visible(actorID, org, id string) ([]model.JointReleaseV
 			continue
 		}
 		// Copy steps so callers cannot mutate store-owned slices or evidence.
-		items = append(items, r.view(cloneRelease(plan)))
+		items = append(items, r.viewFor(actor.ID, cloneRelease(plan), now))
 	}
 	if id != "" && len(items) == 0 {
 		return nil, ErrNotFound
@@ -237,7 +241,9 @@ func cloneRelease(plan model.JointRelease) model.JointRelease {
 			value := *step.Deployment
 			step.Deployment = &value
 		}
+		step.Observations = cloneObservations(step.Observations)
 	}
+	plan.Progressive = cloneProgressive(plan.Progressive)
 	return plan
 }
 
@@ -275,6 +281,15 @@ func (r releaseSnapshot) newPlan(actorID, org string, input model.JointReleaseIn
 	}
 	plan = model.JointRelease{ID: NewID("release_"), OrganizationID: org, Name: name, Environment: environment,
 		CreatedBy: actorID, CreatedAt: time.Now().UTC(), Supersedes: supersedes}
+	if input.Progressive != nil {
+		if supersedes != "" || len(input.Steps) != 3 || !input.Progressive.Valid() {
+			return model.JointRelease{}, nil, ErrRolloutPolicy
+		}
+		plan.ID = "progressive_" + rand.Text()
+		policy := input.Progressive.Clone()
+		plan.Progressive = &model.ProgressiveRelease{Policy: policy, Revision: 1,
+			Audit: []model.RolloutAudit{{Action: "propose_policy", Actor: actorID, At: plan.CreatedAt, Policy: &policy}}}
+	}
 	if r.plan(org, plan.ID).ID != "" {
 		return model.JointRelease{}, nil, ErrConflict
 	}
@@ -302,6 +317,9 @@ func (r releaseSnapshot) newPlan(actorID, org string, input model.JointReleaseIn
 		plan.Steps = append(plan.Steps, model.JointReleaseStep{ReleaseStepPin: pin, Title: c.Title,
 			ApplicationID: c.ApplicationID, CommitSHA: strings.ToLower(c.CommitSHA), Source: source.URL, ProjectURL: projectURL})
 	}
+	if plan.Progressive != nil && !validRolloutPins(plan) {
+		return model.JointRelease{}, nil, ErrRolloutPolicy
+	}
 	if plan.Supersedes == "" {
 		for _, step := range plan.Steps {
 			if step.ReplacesChangeID != "" {
@@ -316,6 +334,9 @@ func (r releaseSnapshot) newPlan(actorID, org string, input model.JointReleaseIn
 		}
 		if !r.canPlan(actor, old, true) {
 			return model.JointRelease{}, nil, ErrReleasePermission
+		}
+		if old.Progressive != nil {
+			return model.JointRelease{}, nil, ErrRolloutLocked
 		}
 		if old.SupersededBy != "" || old.Environment != environment {
 			return model.JointRelease{}, nil, ErrReleaseBlocked
@@ -409,6 +430,9 @@ func deploymentState(step model.JointReleaseStep) string {
 
 // predecessorCause is shared by both the authoritative Gate and the console.
 func (r releaseSnapshot) predecessorCause(plan model.JointRelease, index int) string {
+	if cause := rolloutBlock(plan, index); cause != "" {
+		return cause
+	}
 	if plan.SupersededBy != "" {
 		return "计划已被新计划替代"
 	}
@@ -497,6 +521,9 @@ func (r releaseSnapshot) gate(plan model.JointRelease, index int, pass model.Sto
 		externalTimestampBefore(job.StartedAt, plan.CreatedAt) || job.StartedAt.After(at) {
 		return plan, ErrReleaseJob
 	}
+	if plan.Progressive != nil && job.StartedAt.Before(plan.CreatedAt) {
+		return plan, ErrReleaseJob
+	}
 	if !consume {
 		return plan, nil
 	}
@@ -512,6 +539,9 @@ func (r releaseSnapshot) gate(plan model.JointRelease, index int, pass model.Sto
 	}
 	plan = cloneRelease(plan)
 	plan.Steps[index].Consumption = &model.ReleaseConsumption{PassportID: pass.ID, At: at, JobID: job.JobID, PipelineID: job.PipelineID}
+	if plan.Progressive != nil {
+		plan.Progressive.Revision++
+	}
 	return plan, nil
 }
 
@@ -548,6 +578,9 @@ func (r releaseSnapshot) recordDeployment(plan model.JointRelease, binding deplo
 func (r releaseSnapshot) recordStepDeployment(plan model.JointRelease, i int, binding deploymentJobBinding, event model.GitLabDeployment) (model.JointRelease, bool, error) {
 	step := plan.Steps[i]
 	consumption := step.Consumption
+	if plan.Progressive != nil && !event.OccurredAt.After(consumption.At) {
+		return plan, false, ErrReleaseEvidence
+	}
 	if event.OrganizationID != plan.OrganizationID || event.ProjectID != step.ProjectID || event.ProjectURL != step.ProjectURL || event.Source != step.Source ||
 		event.JobID != consumption.JobID || consumption.PipelineID != binding.PipelineID || !strings.EqualFold(event.CommitSHA, step.CommitSHA) ||
 		event.Environment != plan.Environment || event.DeploymentID <= 0 || event.OccurredAt.IsZero() || event.ReceivedAt.Before(consumption.At) ||
@@ -568,5 +601,15 @@ func (r releaseSnapshot) recordStepDeployment(plan model.JointRelease, i int, bi
 	}
 	plan = cloneRelease(plan)
 	plan.Steps[i].Deployment = &event
+	if plan.Progressive != nil {
+		plan.Progressive.Revision++
+		if event.Status == model.ReleaseDeploymentSuccess {
+			start := event.ReceivedAt
+			if event.OccurredAt.After(start) {
+				start = event.OccurredAt
+			}
+			plan.Steps[i].Observations = []model.RolloutObservation{newRolloutObservation(start, plan.Progressive.Policy)}
+		}
+	}
 	return plan, true, nil
 }

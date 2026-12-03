@@ -1933,7 +1933,11 @@ body.panorama-mode .main-content { width: 100%; max-width: none; min-height: 100
 .joint-panel summary { cursor: pointer; margin-top: 8px; }
 .joint-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
 .joint-step-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 2fr); }
-.joint-fields input { width: 100%; min-width: 0; }
+.joint-fields input, .joint-fields select, .rollout-policy textarea { width: 100%; min-width: 0; }
+.rollout-policy { margin-bottom: 14px; }
+.rollout-policy .joint-row-actions, .rollout-policy form { margin-top: 12px; }
+.rollout-observation { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
+.rollout-observation h5 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
 .joint-edit-steps { display: grid; gap: 10px; margin-bottom: 14px; }
 .joint-form-actions [type="submit"] { margin-inline-start: auto; }
 @media (max-width: 640px) {

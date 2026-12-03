@@ -36,3 +36,35 @@ test("joint timeline separates approval, consumption, and matched deployment; re
   assert(!pending.includes("已核实成功"));
   assert(!pending.includes("创建替代计划"));
 });
+
+test("progressive view preserves breach history and only offers authorized rollout actions", async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {configurable: true, value: {hash: "#/joint-releases/progressive_test"}});
+  t.after(() => previous ? Object.defineProperty(globalThis, "location", previous) : delete globalThis.location);
+  const section = {querySelector: () => null, querySelectorAll: () => []};
+  const main = {innerHTML: "", querySelector: selector => selector === ".rollout-policy" ? section : null};
+  const proposal = {application_id: "app_orders", version: "v5.1.0", percentages: [5, 50, 100], metric: "cg_errors",
+    max_value: 0.02, min_samples: 3, observation_seconds: 30};
+  const step = {change_id: "chg_1", title: "Orders canary", artifact_version: 1, gitlab_job: "deploy_05", gitlab_project_id: 42};
+  const plan = {id: "progressive_test", name: "Orders rollout", status: "PAUSED", created_by: "owner", environment: "production",
+    rollout_actions: ["approve_recovery"], progressive: {policy: proposal, revision: 7, approved_by: "reviewer", audit: [
+      {action: "observation_breached", actor_id: "system:rollout-observer", wave: 5},
+      {action: "request_recovery", actor_id: "owner", wave: 5, reason: "<untrusted reason>"},
+    ]}, steps: [{...step, observations: [{status: "BREACHED", evidence: {sample_count: 3, max_value: .08, samples_sha256: "abc"},
+      recovery: {reason: "<untrusted reason>", requested_by: "owner"}}]}, {...step, change_id: "chg_2"}, {...step, change_id: "chg_3"}],
+    timeline: [{approval_status: "COMPLETED", gate_status: "CONSUMED", deployment_status: "SUCCESS"},
+      {approval_status: "APPROVED", gate_status: "NOT_CONSUMED", deployment_status: "NOT_RUN", blocking_cause: "5% 波次指标超限"}]};
+  const render = async actions => {
+    await renderJointReleases(main, plan.id, "supersede", {...ui, actor: {role: "技术负责人"},
+      api: async () => ({...plan, rollout_actions: actions})});
+    return main.innerHTML;
+  };
+  const authorized = await render(plan.rollout_actions);
+  for (const label of ["5% → 50% → 100%", "暂停推进", "指标超限", "0.08", "5% 波次指标超限", "批准重新观测", "系统自动观测", "会自动拉取", "&lt;untrusted reason&gt;"]) {
+    assert(authorized.includes(label), label);
+  }
+  for (const absent of ["<untrusted reason>", "创建替代计划", "从 Prometheus 拉取观测", "修改策略并重新送审"]) {
+    assert(!authorized.includes(absent), absent);
+  }
+  assert(!(await render([])).includes("批准重新观测"));
+});

@@ -2,14 +2,18 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +25,12 @@ import (
 )
 
 func TestHTTPJointReleaseGitLabEndToEnd(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) { exerciseHTTPJointRelease(t, false, false) })
+	t.Run("progressive", func(t *testing.T) { exerciseHTTPJointRelease(t, true, false) })
+	t.Run("automatic_progressive", func(t *testing.T) { exerciseHTTPJointRelease(t, true, true) })
+}
+
+func exerciseHTTPJointRelease(t *testing.T, progressive, automatic bool) {
 	const env, hookToken, readToken = "production", "test-webhook-secret", "test-read-api-secret"
 	t.Setenv("CHANGEGUARD_PASSPORT_HMAC_SECRET", strings.Repeat("j", 32))
 	t.Setenv("CHANGEGUARD_GITLAB_SIGNING_TOKEN", "")
@@ -48,6 +58,16 @@ func TestHTTPJointReleaseGitLabEndToEnd(t *testing.T) {
 	project := gitlab.URL + "/test/orders"
 	// Seed organization/user via the same session and CSRF endpoints as the Web UI.
 	data := store.NewMemory()
+	var shift, fixedTime atomic.Int64
+	now := func() time.Time {
+		if fixed := fixedTime.Load(); fixed != 0 {
+			return time.Unix(0, fixed).UTC()
+		}
+		return time.Now().Add(time.Duration(shift.Load()))
+	}
+	if progressive {
+		data = store.NewMemoryWithClock(now)
+	}
 	svc := service.New(data, idempotencyRunner{}, idempotencyAnalyzer{})
 	svc.Start(t.Context(), 1)
 	logger := log.New(io.Discard, "", 0)
@@ -128,17 +148,22 @@ func TestHTTPJointReleaseGitLabEndToEnd(t *testing.T) {
 		body, _ := request(joint, method, path, subject, headers, value, expected, result)
 		return body
 	}
-	var invite model.InviteCreated
-	const developerEmail = "developer@joint-release-test.example"
-	call(http.MethodPost, "/api/enterprise/invites", &owner, nil, model.CreateInviteInput{Email: developerEmail, Role: model.RoleDeveloper}, http.StatusCreated, &invite)
-	var developer sessionFixture
-	_, cookies := request(joint, http.MethodPost, "/api/auth/invitations/accept", nil, nil, model.AcceptInviteInput{
-		Token: invite.PlainToken, Name: "developer", Email: developerEmail, Password: "fixture-developer-password1",
-	}, http.StatusCreated, &developer.AuthSession)
-	if len(cookies) == 0 {
-		t.Fatal("invite acceptance did not open a session")
+	inviteMember := func(name, role string) sessionFixture {
+		t.Helper()
+		var invite model.InviteCreated
+		email := name + "@joint-release-test.example"
+		call(http.MethodPost, "/api/enterprise/invites", &owner, nil, model.CreateInviteInput{Email: email, Role: role}, http.StatusCreated, &invite)
+		var member sessionFixture
+		_, cookies := request(joint, http.MethodPost, "/api/auth/invitations/accept", nil, nil, model.AcceptInviteInput{
+			Token: invite.PlainToken, Name: name, Email: email, Password: "fixture-member-password1",
+		}, http.StatusCreated, &member.AuthSession)
+		if len(cookies) == 0 {
+			t.Fatal("invite acceptance did not open a session")
+		}
+		member.cookie = cookies[0]
+		return member
 	}
-	developer.cookie = cookies[0]
+	developer := inviteMember("developer", model.RoleDeveloper)
 	mkApp := func(name string) string {
 		t.Helper()
 		a, err := svc.CreateApplication(model.SaveApplicationInput{Name: name, Owner: "on-call", RepositoryURL: project, Environment: env}, owner.User.ID)
@@ -158,9 +183,12 @@ func TestHTTPJointReleaseGitLabEndToEnd(t *testing.T) {
 		sha        string
 		credential model.PassportCredential
 	}
+	var plannedOffset time.Duration
 	mkChange := func(title, app, job, sha string, migration bool) changeFixture {
 		t.Helper()
+		plannedOffset += 2 * time.Hour // preserve the normal same-application conflict policy
 		input := model.CreateChangeInput{Title: title, ApplicationID: app, Environment: env, RepositoryURL: project, CommitSHA: sha,
+			PlannedAt:    time.Now().Add(plannedOffset),
 			RollbackPlan: "Restore the previous approved version", ReleasePlan: model.ReleasePlan{
 				Strategy: "金丝雀发布", ObservationMinutes: 15, SuccessMetrics: []string{"HTTP 5xx"},
 			}, Artifacts: []model.ChangeArtifact{{Kind: model.ArtifactConfig, Name: "app.yaml", Content: "debug: false\nauth_enabled: true\ntls_verify: true"}}}
@@ -199,7 +227,8 @@ func TestHTTPJointReleaseGitLabEndToEnd(t *testing.T) {
 		}
 		change, err = svc.Approve(change.ID, owner.User.ID, "approved in fixture")
 		if err != nil {
-			t.Fatalf("approve %q in %s: %v", title, change.Status, err)
+			checked, _ := svc.Change(change.ID)
+			t.Fatalf("approve %q after checks: %s: %v", title, checked.Status, err)
 		}
 		credential, err := svc.IssuePassport(change.ID, owner.User.ID, 0)
 		if err != nil {
@@ -268,6 +297,324 @@ func TestHTTPJointReleaseGitLabEndToEnd(t *testing.T) {
 		if want == http.StatusAccepted && bytes.Contains(response, []byte(`"ignored":true`)) == accepted {
 			t.Fatalf("deployment #%d accepted=%v, response=%s", deployment, accepted, response)
 		}
+	}
+
+	if progressive {
+		reviewer := inviteMember("reviewer", model.RoleReviewer)
+		otherReviewer := inviteMember("other-reviewer", model.RoleReviewer)
+		call(http.MethodPut, "/api/enterprise/members/"+reviewer.User.ID, &owner, nil, model.UpdateMemberInput{
+			Role: model.RoleReviewer, Active: true, ApplicationGrants: []model.ApplicationGrantInput{{ApplicationID: appID, CanReview: true}},
+		}, http.StatusOK, nil)
+		const metric = "cg_canary_error_ratio"
+		const version = "v5.1.0"
+		sha := strings.Repeat("a", 40)
+		canary := mkChange("5 percent", appID, "deploy_05", sha, false)
+		half := mkChange("50 percent", appID, "deploy_50", sha, false)
+		full := mkChange("100 percent", appID, "deploy_100", sha, false)
+		var mode atomic.Value
+		mode.Store("outage")
+		var reads atomic.Int32
+		var execution atomic.Value
+		inFlight := make(chan struct{}, 1)
+		server.gitLabWebhookNow = now
+		prom := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads.Add(1)
+			if r.Header.Get("Authorization") != "Bearer local-fixture" {
+				t.Error("missing read credential")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			end, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("time"))
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			wave, job := "5", "901"
+			query := r.URL.Query().Get("query")
+			for _, pair := range [][2]string{{"50", "902"}, {"100", "903"}} {
+				if strings.Contains(query, `cg_wave="`+pair[0]+`"`) {
+					wave, job = pair[0], pair[1]
+				}
+			}
+			labels := map[string]string{"__name__": metric, "cg_org": owner.Organization.ID, "cg_app": appID, "cg_env": env,
+				"cg_version": version, "cg_release": execution.Load().(string), "cg_wave": wave, "cg_commit": sha, "cg_job": job, "cg_project": "42", "cg_pipeline": "900"}
+			for k, v := range labels {
+				if k != "__name__" && !strings.Contains(query, fmt.Sprintf("%s=%q", k, v)) {
+					t.Errorf("query lacked exact %s scope", k)
+				}
+			}
+			value := "0.01"
+			switch mode.Load() {
+			case "outage":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case "in-flight":
+				select {
+				case inFlight <- struct{}{}:
+				default:
+				}
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+				return
+			case "other-job":
+				labels["cg_job"] = "111"
+			case "other-version":
+				labels["cg_version"] = "v5.0.0"
+			case "earlier-success":
+				end = end.Add(-time.Minute)
+			case "breach":
+				value = "0.08"
+			}
+			var values [][]any
+			for _, offset := range []time.Duration{25, 15, 5} {
+				values = append(values, []any{float64(end.Add(-offset*time.Second).UnixMilli()) / 1000, value})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix",
+				"result": []any{map[string]any{"metric": labels, "values": values}}}})
+		}))
+		defer prom.Close()
+		server.rolloutMetrics, err = integration.NewPrometheusRolloutClient(owner.Organization.ID, prom.URL, "local-fixture", metric, prom.Client().Transport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		threshold := 0.02
+		policy := model.RolloutPolicy{ApplicationID: appID, Version: version, Percentages: []int{5, 50, 100}, Metric: metric,
+			MaxValue: &threshold, MinSamples: 3, ObservationSeconds: 30}
+		input := model.JointReleaseInput{Name: "Orders progressive", Environment: env, Progressive: &policy, Steps: []model.ReleaseStepPin{canary.pin, half.pin, full.pin}}
+		var plan model.JointReleaseView
+		badPolicy := policy.Clone()
+		badPolicy.Metric = "unlisted_metric"
+		bad := input
+		bad.Progressive = &badPolicy
+		call(http.MethodPost, plans, &owner, nil, bad, http.StatusBadRequest, nil)
+		browserStage := func(stage string, subject sessionFixture, id, reason string) string {
+			t.Helper()
+			if automatic || os.Getenv("CHANGEGUARD_ROLLOUT_BROWSER_CDP") == "" {
+				return ""
+			}
+			payload, err := json.Marshal(map[string]any{"base": joint.URL, "stage": stage, "session": subject.cookie, "id": id, "reason": reason, "input": input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), "node", "../../tests/browser/progressive-release-smoke.mjs")
+			cmd.Stdin = bytes.NewReader(payload)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("browser %s: %v\n%s", stage, err, out)
+			}
+			t.Logf("Chromium console: %s passed", stage)
+			return string(out)
+		}
+		if created := browserStage("create", owner, "", ""); created != "" {
+			plan = detail(created)
+		} else {
+			call(http.MethodPost, plans, &owner, nil, input, http.StatusCreated, &plan)
+		}
+		releaseID := plan.ID
+		execution.Store(releaseID)
+		path := plans + "/" + releaseID + "/rollout"
+		operate := func(subject *sessionFixture, action, reason string, replacement *model.RolloutPolicy, status int) {
+			t.Helper()
+			plan = detail(releaseID)
+			payload := model.RolloutActionInput{Action: action, Reason: reason, Revision: plan.Progressive.Revision, Policy: replacement}
+			call(http.MethodPost, path, subject, nil, payload, status, nil)
+		}
+		operateWithBrowser := func(stage string, subject sessionFixture, action, reason string) {
+			t.Helper()
+			if !automatic && os.Getenv("CHANGEGUARD_ROLLOUT_BROWSER_CDP") != "" {
+				browserStage(stage, subject, releaseID, reason)
+			} else {
+				operate(&subject, action, reason, nil, http.StatusOK)
+			}
+		}
+		canaryToken := setJob(canary, 901, canary.pin.JobName, time.Now().UTC())
+		halfToken := setJob(half, 902, half.pin.JobName, time.Now().UTC())
+		fullToken := setJob(full, 903, full.pin.JobName, time.Now().UTC())
+		gate("verify", canary, "", http.StatusConflict, "RELEASE_BLOCKED")
+		gate("consume", canary, canaryToken, http.StatusConflict, "RELEASE_BLOCKED")
+		operate(nil, model.RolloutApprove, "", nil, http.StatusUnauthorized)
+		call(http.MethodPost, path, nil, map[string]string{"X-Actor-ID": model.RolloutSystemActor},
+			model.RolloutActionInput{Action: model.RolloutApprove, Revision: plan.Progressive.Revision}, http.StatusUnauthorized, nil)
+		call(http.MethodPost, path, &owner, nil, map[string]any{"action": model.RolloutApprove, "revision": plan.Progressive.Revision,
+			"actor_id": model.RolloutSystemActor}, http.StatusBadRequest, nil)
+		operate(&outsider, model.RolloutApprove, "", nil, http.StatusNotFound)
+		operate(&owner, model.RolloutApprove, "", nil, http.StatusForbidden)
+		operate(&developer, model.RolloutApprove, "", nil, http.StatusForbidden)
+		operate(&otherReviewer, model.RolloutApprove, "", nil, http.StatusForbidden)
+		call(http.MethodPost, path, &reviewer, map[string]string{"X-CSRF-Token": ""}, model.RolloutActionInput{Action: model.RolloutApprove, Revision: plan.Progressive.Revision}, http.StatusForbidden, nil)
+		operateWithBrowser("approve", reviewer, model.RolloutApprove, "")
+		policy.ObservationSeconds = 31
+		operate(&owner, model.RolloutAmend, "", &policy, http.StatusOK)
+		gate("consume", canary, canaryToken, http.StatusConflict, "RELEASE_BLOCKED")
+		call(http.MethodPost, path, &reviewer, nil, model.RolloutActionInput{Action: model.RolloutApprove, Revision: 1}, http.StatusConflict, nil)
+		operate(&reviewer, model.RolloutApprove, "", nil, http.StatusOK)
+		gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+		gate("consume", canary, canaryToken, http.StatusOK, "GATE_ALLOWED")
+		operate(&owner, model.RolloutAmend, "", &policy, http.StatusConflict)
+		call(http.MethodPost, plans, &owner, nil, model.JointReleaseInput{Name: "skip canary", Environment: env, Supersedes: plan.ID,
+			Steps: []model.ReleaseStepPin{half.pin, full.pin}}, http.StatusConflict, nil)
+		call(http.MethodPost, "/api/integrations/gitlab/webhook", nil, map[string]string{"X-Gitlab-Event": "Pipeline Hook", "X-Gitlab-Token": hookToken},
+			map[string]any{"object_kind": "pipeline", "object_attributes": map[string]any{"id": 900, "status": "success", "sha": sha}}, http.StatusAccepted, nil)
+		emit(canary, 901, 501, env, "success", plan.CreatedAt, hookToken, false)
+		if !automatic {
+			operate(&owner, model.RolloutRefresh, "", nil, http.StatusConflict)
+			if reads.Load() != 0 {
+				t.Fatal("queried before deployment proof")
+			}
+		}
+		shift.Store(int64(time.Second))
+		emit(canary, 901, 502, env, "success", server.gitLabWebhookNow().UTC(), hookToken, true)
+		if automatic {
+			start := func(handler *Server) func() {
+				handler.rolloutInterval = 10 * time.Millisecond
+				ctx, stop := context.WithCancel(t.Context())
+				done := handler.StartRolloutObservation(ctx)
+				return func() {
+					stop()
+					select {
+					case <-done:
+					case <-time.After(2 * time.Second):
+						t.Error("automatic observation did not stop promptly")
+					}
+				}
+			}
+			stop := start(server)
+			defer stop()
+			wait := func(check func(model.JointReleaseView) bool) model.JointReleaseView {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					got := detail(releaseID)
+					if check(got) {
+						return got
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("worker did not reach expected state: %s; timeline: %+v", got.Status, got.Timeline)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			due := func(wave, window int) {
+				obs := detail(releaseID).Steps[wave].Observations[window]
+				fixedTime.Store(obs.End.Add(model.RolloutIngestionLag).UnixNano())
+			}
+			due(0, 0)
+			outage := wait(func(p model.JointReleaseView) bool {
+				return p.Steps[0].Observations[0].PullIssue == model.RolloutPullUnavailable
+			})
+			if outage.Status != "OBSERVING" || outage.Steps[0].Observations[0].Evidence != nil ||
+				!strings.Contains(outage.Timeline[0].BlockingCause, "自动拉取未能") {
+				t.Fatalf("outage did not fail closed: %+v", outage.Timeline)
+			}
+			gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+			mode.Store("breach")
+			paused := wait(func(p model.JointReleaseView) bool { return p.Status == "PAUSED" })
+			breach, audit := paused.Steps[0].Observations[0], paused.Progressive.Audit
+			if breach.Evidence == nil || breach.Evidence.Max != .08 || audit[len(audit)-1].Actor != model.RolloutSystemActor ||
+				audit[len(audit)-1].Action != "observation_breached" {
+				t.Fatalf("missing automatic 5%% breach: %+v", breach)
+			}
+			gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+			mode.Store("good")
+			operate(&owner, model.RolloutRequestRecovery, "已修复上游资源饱和", nil, http.StatusOK)
+			operate(&owner, model.RolloutApproveRecovery, "", nil, http.StatusForbidden)
+			gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+			mode.Store("earlier-success")
+			operate(&reviewer, model.RolloutApproveRecovery, "", nil, http.StatusOK)
+			gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+			due(0, 1)
+			wait(func(p model.JointReleaseView) bool {
+				return p.Steps[0].Observations[1].PullIssue == model.RolloutPullWaiting
+			})
+			gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+			mode.Store("good")
+			recovered := wait(func(p model.JointReleaseView) bool { return p.Steps[0].Observations[1].Status == model.RolloutPassed })
+			history := recovered.Steps[0].Observations
+			if history[0].Evidence == nil || *history[0].Evidence != *breach.Evidence ||
+				history[0].Recovery == nil || history[0].Recovery.ApprovedBy != reviewer.User.ID ||
+				!history[1].Start.After(history[0].End) || history[1].Evidence.First.Before(history[1].Start) {
+				t.Fatalf("lost or reused history: %+v", history)
+			}
+			gate("consume", full, fullToken, http.StatusConflict, "RELEASE_BLOCKED")
+			gate("consume", half, halfToken, http.StatusOK, "GATE_ALLOWED")
+			fixedTime.Add(int64(time.Second))
+			emit(half, 902, 503, env, "success", now().UTC(), hookToken, true)
+			due(1, 0)
+			wait(func(p model.JointReleaseView) bool { return p.Steps[1].Observations[0].Status == model.RolloutPassed })
+			gate("consume", full, fullToken, http.StatusOK, "GATE_ALLOWED")
+			fixedTime.Add(int64(time.Second))
+			emit(full, 903, 504, env, "success", now().UTC(), hookToken, true)
+			mode.Store("in-flight")
+			due(2, 0)
+			select {
+			case <-inFlight:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not start the final wave read")
+			}
+			stop()
+			if obs := detail(releaseID).Steps[2].Observations[0]; obs.Evidence != nil || obs.PullIssue != "" || obs.Status != model.RolloutPending {
+				t.Fatalf("shutdown changed the in-flight observation: %+v", obs)
+			}
+			restarted := New(svc, manager, logger)
+			restarted.gitLabRelease, restarted.rolloutMetrics = server.gitLabRelease, server.rolloutMetrics
+			mode.Store("good")
+			defer start(restarted)()
+			wait(func(p model.JointReleaseView) bool { return p.Status == "COMPLETED" })
+			return
+		}
+		operate(&owner, model.RolloutRefresh, "", nil, http.StatusConflict)
+		if reads.Load() != 0 {
+			t.Fatal("queried before closed window")
+		}
+		shift.Store(int64(33 * time.Second))
+		call(http.MethodPost, path, &owner, nil, map[string]any{"action": model.RolloutRefresh, "revision": detail(releaseID).Progressive.Revision,
+			"max_value": 0, "url": prom.URL}, http.StatusBadRequest, nil)
+		operate(&developer, model.RolloutRefresh, "", nil, http.StatusForbidden)
+		operate(&owner, model.RolloutRefresh, "", nil, http.StatusServiceUnavailable)
+		for _, state := range []string{"other-job", "other-version", "earlier-success"} {
+			mode.Store(state)
+			operate(&owner, model.RolloutRefresh, "", nil, http.StatusConflict)
+			gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+		}
+		mode.Store("breach")
+		operate(&owner, model.RolloutRefresh, "", nil, http.StatusOK)
+		gate("verify", half, "", http.StatusConflict, "RELEASE_BLOCKED")
+		gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+		if got := detail(releaseID); got.Status != "PAUSED" || got.Steps[0].Observations[0].Evidence.Max != .08 {
+			t.Fatal("breach not persisted")
+		}
+		operateWithBrowser("request", owner, model.RolloutRequestRecovery, "Investigated spike; corrected latency upstream")
+		operate(&owner, model.RolloutApproveRecovery, "", nil, http.StatusForbidden)
+		operateWithBrowser("recover", reviewer, model.RolloutApproveRecovery, "")
+		gate("consume", half, halfToken, http.StatusConflict, "RELEASE_BLOCKED")
+		mode.Store("good")
+		shift.Store(int64(66 * time.Second))
+		operateWithBrowser("refresh", reviewer, model.RolloutRefresh, "")
+		gate("verify", half, "", http.StatusOK, "GATE_ALLOWED")
+		gate("consume", full, fullToken, http.StatusConflict, "RELEASE_BLOCKED")
+		gate("consume", half, halfToken, http.StatusOK, "GATE_ALLOWED")
+		shift.Store(int64(67 * time.Second))
+		emit(half, 902, 503, env, "success", server.gitLabWebhookNow().UTC(), hookToken, true)
+		shift.Store(int64(99 * time.Second))
+		operate(&owner, model.RolloutRefresh, "", nil, http.StatusOK)
+		gate("consume", full, fullToken, http.StatusOK, "GATE_ALLOWED")
+		shift.Store(int64(100 * time.Second))
+		emit(full, 903, 504, env, "success", server.gitLabWebhookNow().UTC(), hookToken, true)
+		if detail(releaseID).Status != "OBSERVING" {
+			t.Fatal("final wave must also be observed")
+		}
+		shift.Store(int64(132 * time.Second))
+		operate(&owner, model.RolloutRefresh, "", nil, http.StatusOK)
+		final := detail(releaseID)
+		obs := final.Steps[0].Observations
+		if final.Status != "COMPLETED" || len(obs) != 2 || obs[0].Status != model.RolloutBreached || obs[0].Recovery.ApprovedBy != reviewer.User.ID ||
+			obs[1].Status != model.RolloutPassed || !obs[1].Start.After(obs[0].End) || !strings.Contains(obs[0].Recovery.Reason, "Investigated") || len(final.Progressive.Audit) < 9 {
+			t.Fatalf("progressive release did not retain evidence and audit: %+v", final)
+		}
+		return
 	}
 
 	migration := mkChange("Migrate orders", databaseID, "migrate_orders", strings.Repeat("a", 40), true)

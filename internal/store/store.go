@@ -633,6 +633,9 @@ func (s *Store) Users() []model.User {
 }
 
 func (s *Store) User(id string) (model.User, error) {
+	if id == model.RolloutSystemActor {
+		return model.User{}, ErrNotFound
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, item := range s.data.Users {
