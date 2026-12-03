@@ -191,21 +191,20 @@ jobs:
           cp -r "$RELEASE_DIR/agent-app" "$PKG_DIR/"
           tar -czf "$RUNNER_TEMP/public-assets/$RELEASE_ID.tar.gz" -C "$RUNNER_TEMP/package" "$RELEASE_ID"
 
-      - name: Restore a pristine checkout before stamping the CLI
+      - name: Stage an isolated source copy for the CLI build
         run: |
-          # Earlier steps (npm ci, pip install -e, python caches, go mod
-          # download) leave build products in this checkout. `go build
-          # -buildvcs` reads the worktree, so any unignored leftover stamps
-          # vcs.modified=true and the provenance check below fails for a
-          # reason that has nothing to do with the committed source.
-          git checkout -- .
-          git clean -xdf
-          status="$(git status --porcelain=v1 --untracked-files=all)"
-          if [ -n "$status" ]; then
-            printf '%s\n' "$status"
-            echo "::error::release checkout is not clean at $GITHUB_SHA"
-            exit 1
-          fi
+          # Earlier steps (npm ci, pip install -e, go mod download, deploy
+          # tests running as root) leave build products in this checkout, and
+          # some of them cannot be removed by `git clean`. `go build -buildvcs`
+          # reads the worktree, so building here would stamp
+          # vcs.modified=true. Clone the tagged commit into a throwaway
+          # directory instead: a real `.git` directory is required, because a
+          # `git worktree` link file makes Go record no VCS information at all.
+          cli_source="$RUNNER_TEMP/cli-source"
+          git clone --shared --no-checkout . "$cli_source"
+          git -C "$cli_source" checkout --detach "$GITHUB_SHA"
+          test -z "$(git -C "$cli_source" status --porcelain=v1 --untracked-files=all)"
+          echo "CHANGEGUARD_CLI_WORKTREE=$cli_source" >> "$GITHUB_ENV"
 
       - name: Build the standalone Gate CLI and write portable checksums
         id: assets

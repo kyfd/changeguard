@@ -5,8 +5,8 @@
 ### 修复
 
 - 修复 `v5.1.3` 的发布失败：Release 任务在构建独立 Gate CLI 之前，同一检出目录里已经跑过 `npm ci`、`pip install -e .`、Go 模块下载等步骤，留下的 `__pycache__` 等未忽略文件会让 `go build -buildvcs` 把二进制标记为 `vcs.modified=true`，来源校验随即中断，未产出正式资产。
-- Release 工作流在构建 CLI 前新增“还原干净检出”步骤：先复原被修改的已跟踪文件、清除未跟踪产物，再断言工作区为空才开始构建，使二进制的“未修改”标记真实可信，而不是放宽校验。
-- `package-release-assets.py` 自身也拒绝在脏工作区上构建，并显式请求 `-buildvcs=true`，避免来源信息被静默降级；`.gitignore` 补齐 `__pycache__/`、`*.py[cod]`、`*.egg-info/`、`.pytest_cache/`，消除本仓库内真实存在的污染源。
+- Release 工作流在构建 CLI 前，把标签对应的提交克隆到独立的临时目录再构建：原检出目录里的产物既会污染 `vcs.modified`，其中一部分（root 持有的 `Temp/tests/*`）连 `git clean` 都删不掉。这里必须用真正的 `.git` 目录，`git worktree` 的链接文件会让 Go 完全不记录 VCS 信息。
+- `package-release-assets.py` 支持 `CHANGEGUARD_CLI_WORKTREE` 指定构建目录，并自行拒绝脏工作区；同时显式请求 `-buildvcs=true`，避免来源信息被静默降级。`.gitignore` 补齐 `__pycache__/`、`*.py[cod]`、`*.egg-info/`、`.pytest_cache/`。
 
 ### 升级
 

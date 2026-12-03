@@ -40,14 +40,18 @@ def main(tag, directory, server_archive=None, cli_only=False):
             raise SystemExit(f"missing or empty server archive: {archive.name}")
 
     gate = directory / f"changeguard-gate-{version}-linux-amd64"
-    repository = Path(__file__).resolve().parents[2]
-    require_clean_worktree(repository)
+    # The release job checks the tagged commit out into a throwaway worktree,
+    # because the build checkout itself carries unremovable build products. CI
+    # builds in place and passes nothing, so the repository is the default.
+    source = os.environ.get("CHANGEGUARD_CLI_WORKTREE") or Path(__file__).resolve().parents[2]
+    source = Path(source).resolve(strict=True)
+    require_clean_worktree(source)
     with tempfile.TemporaryDirectory(dir=directory) as staging:
         binary = Path(staging) / gate.name
         subprocess.run(
             ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=true", "-ldflags=-s -w",
              "-o", str(binary), "./cmd/changeguard-gate"],
-            cwd=repository,
+            cwd=source,
             env=dict(os.environ, GOTOOLCHAIN="local", GOPROXY="off", CGO_ENABLED="0",
                      GOOS="linux", GOARCH="amd64", GOAMD64="v1"),
             check=True,
