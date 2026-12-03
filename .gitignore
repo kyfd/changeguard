@@ -16,6 +16,13 @@ coverage.out
 node_modules/
 test-results/
 playwright-report/
+# Python build products. `pip install -e .` and any imported script drop these
+# into the checkout, and an unignored file makes `go build` stamp
+# vcs.modified=true, which fails the release provenance check.
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
 
 # Images: keep runtime screenshots out of git. Product shots for the README
 # are force-tracked under docs/assets.
