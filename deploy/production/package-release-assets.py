@@ -10,14 +10,16 @@ import sys
 import tempfile
 
 
-def main(tag, directory):
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-        raise SystemExit("release tag must use vX.Y.Z format")
+def main(tag, directory, server_archive=None, cli_only=False):
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or cli_only and server_archive:
+        raise SystemExit("release tag must use vX.Y.Z format; CLI-only mode cannot take a server archive")
     version = tag[1:].replace(".", "-")
     directory = Path(directory).resolve(strict=True)
-    archive = directory / f"changeguard-{version}.tar.gz"
-    if not archive.is_file() or not archive.stat().st_size:
-        raise SystemExit(f"missing or empty server archive: {archive.name}")
+    archive = None
+    if not cli_only:
+        archive = Path(server_archive).resolve(strict=True) if server_archive else directory / f"changeguard-{version}.tar.gz"
+        if not archive.is_file() or not archive.stat().st_size:
+            raise SystemExit(f"missing or empty server archive: {archive.name}")
 
     gate = directory / f"changeguard-gate-{version}-linux-amd64"
     repository = Path(__file__).resolve().parents[2]
@@ -33,7 +35,7 @@ def main(tag, directory):
         )
         binary.replace(gate)
 
-    for asset in (archive, gate):
+    for asset in ([archive] if archive else []) + [gate]:
         digest = hashlib.sha256()
         with asset.open("rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -46,6 +48,11 @@ def main(tag, directory):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit(f"usage: {sys.argv[0]} <vX.Y.Z> <asset-directory>")
-    main(*sys.argv[1:])
+    if len(sys.argv) == 3:
+        main(sys.argv[1], sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[3] == "--cli-only":
+        main(sys.argv[1], sys.argv[2], None, True)
+    elif len(sys.argv) == 4:
+        main(sys.argv[1], sys.argv[2], sys.argv[3])
+    else:
+        raise SystemExit(f"usage: {sys.argv[0]} <vX.Y.Z> <asset-directory> [server-archive | --cli-only]")

@@ -2,6 +2,7 @@ name: Release
 
 # 触发：推送标准语义版本标签（如 v3.0.1）
 # 产出：核心升级包、独立 Linux/amd64 Gate CLI、各自的 .sha256 和 CycloneDX SBOM
+# 自 5.1.1：PR 的 quality-release-assets 也核对 CLI 源码来源与可移植校验记录
 #
 # 升级包结构（与 deploy/production/changeguard-core-install.sh 兼容）：
 #   changeguard-<version>.tar.gz
@@ -199,7 +200,8 @@ jobs:
         run: |
           assets="$RUNNER_TEMP/public-assets"
           python3 deploy/production/package-release-assets.py "$RELEASE_TAG" "$assets"
-          buildinfo="$(go version -m "$assets/changeguard-gate-$ASSET_VERSION-linux-amd64")"
+          cli="$assets/changeguard-gate-${ASSET_VERSION}-linux-amd64"
+          buildinfo="$(go version -m "$cli")"
           grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$buildinfo"
           grep -Fx $'\tbuild\tvcs.modified=false' <<< "$buildinfo"
           echo "archive_sha256=$(awk '{print $1}' "$assets/$RELEASE_ID.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
