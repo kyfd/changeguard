@@ -202,10 +202,9 @@ jobs:
           python3 deploy/production/package-release-assets.py "$RELEASE_TAG" "$assets"
           cli="$assets/changeguard-gate-${ASSET_VERSION}-linux-amd64"
           buildinfo="$(go version -m "$cli")"
-          grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$buildinfo"
-          grep -Fx $'\tbuild\tvcs.modified=false' <<< "$buildinfo"
+          test "$(printf '%s\n' "$buildinfo" | sed -n 's/^[[:space:]]*build[[:space:]]*vcs\.revision=//p')" = "$GITHUB_SHA"
+          test "$(printf '%s\n' "$buildinfo" | sed -n 's/^[[:space:]]*build[[:space:]]*vcs\.modified=//p')" = "false"
           echo "archive_sha256=$(awk '{print $1}' "$assets/$RELEASE_ID.tar.gz.sha256")" >> "$GITHUB_OUTPUT"
-
       - name: Generate release CycloneDX SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
