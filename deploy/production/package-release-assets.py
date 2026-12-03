@@ -10,12 +10,12 @@ import sys
 import tempfile
 
 
-def main(tag, directory):
+def main(tag, directory, server_archive=None):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise SystemExit("release tag must use vX.Y.Z format")
     version = tag[1:].replace(".", "-")
     directory = Path(directory).resolve(strict=True)
-    archive = directory / f"changeguard-{version}.tar.gz"
+    archive = Path(server_archive).resolve(strict=True) if server_archive else directory / f"changeguard-{version}.tar.gz"
     if not archive.is_file() or not archive.stat().st_size:
         raise SystemExit(f"missing or empty server archive: {archive.name}")
 
@@ -46,6 +46,6 @@ def main(tag, directory):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit(f"usage: {sys.argv[0]} <vX.Y.Z> <asset-directory>")
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit(f"usage: {sys.argv[0]} <vX.Y.Z> <asset-directory> [server-archive]")
     main(*sys.argv[1:])

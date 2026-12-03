@@ -246,7 +246,7 @@ jobs:
           set -euo pipefail
           assets="$RUNNER_TEMP/gate-provenance"
           mkdir -p "$assets"
-          python3 deploy/production/package-release-assets.py v5.1.0 "$assets"
+          python3 deploy/production/package-release-assets.py v5.1.0 "$assets" "$RUNNER_TEMP/cli-only-server.tar.gz"
           cli="$assets/changeguard-gate-5-1-0-linux-amd64"
           buildinfo="$(go version -m "$cli")"
           grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$buildinfo"
