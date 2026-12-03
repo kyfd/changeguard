@@ -252,8 +252,8 @@ jobs:
           python3 deploy/production/package-release-assets.py v5.1.0 "$assets" --cli-only
           cli="$assets/changeguard-gate-5-1-0-linux-amd64"
           buildinfo="$(go version -m "$cli")"
-          grep -Fx $'\tbuild\tvcs.revision='"$GITHUB_SHA" <<< "$buildinfo"
-          grep -Fx $'\tbuild\tvcs.modified=false' <<< "$buildinfo"
+          test "$(printf '%s\n' "$buildinfo" | sed -n 's/^[[:space:]]*build[[:space:]]*vcs\.revision=//p')" = "$GITHUB_SHA"
+          test "$(printf '%s\n' "$buildinfo" | sed -n 's/^[[:space:]]*build[[:space:]]*vcs\.modified=//p')" = "false"
           grep -Fx "$(awk '{print $1}' "$cli.sha256")  $(basename "$cli")" "$cli.sha256"
   e2e:
     name: e2e
