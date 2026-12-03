@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Finish the public assets without changing the assembled server archive."""
+"""Finish the public assets without changing the assembled server archive.
+
+The Gate CLI is stamped with its source revision by `go build -buildvcs`, so it
+must be built from a checkout whose worktree still matches the commit. The
+release runner writes build products (npm, pip, python caches) into that same
+checkout, and any file Git does not ignore flips `vcs.modified` to true. Assert
+the clean state here instead of shipping a CLI that claims to be modified.
+"""
 
 import hashlib
 import os
@@ -8,6 +15,17 @@ import re
 import subprocess
 import sys
 import tempfile
+
+
+def require_clean_worktree(repository):
+    status = subprocess.run(
+        ["git", "-C", str(repository), "status", "--porcelain=v1", "--untracked-files=all"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if status:
+        raise SystemExit(
+            "Gate CLI needs a clean checkout to record its revision; found:\n" + status
+        )
 
 
 def main(tag, directory, server_archive=None, cli_only=False):
@@ -23,10 +41,11 @@ def main(tag, directory, server_archive=None, cli_only=False):
 
     gate = directory / f"changeguard-gate-{version}-linux-amd64"
     repository = Path(__file__).resolve().parents[2]
+    require_clean_worktree(repository)
     with tempfile.TemporaryDirectory(dir=directory) as staging:
         binary = Path(staging) / gate.name
         subprocess.run(
-            ["go", "build", "-mod=readonly", "-trimpath", "-ldflags=-s -w",
+            ["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=true", "-ldflags=-s -w",
              "-o", str(binary), "./cmd/changeguard-gate"],
             cwd=repository,
             env=dict(os.environ, GOTOOLCHAIN="local", GOPROXY="off", CGO_ENABLED="0",
