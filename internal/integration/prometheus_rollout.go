@@ -83,8 +83,8 @@ func (c *PrometheusRolloutClient) Metrics(org string) []string {
 	return names
 }
 
-// Read a range vector at one exact instant. Unlike query_range's evaluated
-// points, this returns the original scrape timestamps, not lookback repeats.
+// Observe reads a range vector at one exact instant. Unlike query_range's
+// evaluated points, it returns the original scrape timestamps, not lookback repeats.
 func (c *PrometheusRolloutClient) Observe(ctx context.Context, q model.RolloutObservationQuery) (model.RolloutSampleSummary, error) {
 	var empty model.RolloutSampleSummary
 	if !q.Policy.Valid() || !c.Allows(q.OrganizationID, q.Policy.Metric) || q.End.Sub(q.Start) != q.Policy.Duration() ||

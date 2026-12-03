@@ -230,8 +230,8 @@ func (r releaseSnapshot) rolloutActions(actorID string, plan model.JointRelease,
 	return actions
 }
 
-// Prepare and commit use identical authorization and revision checks. The
-// caller performs I/O between them, outside any store lock or transaction.
+// PrepareRolloutObservation checks the same authorization and revision as the
+// commit; the caller performs I/O between them, outside any store lock or transaction.
 func (s *Store) PrepareRolloutObservation(actor, org, id string, action model.RolloutActionInput) (model.RolloutObservationQuery, error) {
 	if action.Action != model.RolloutRefresh {
 		return model.RolloutObservationQuery{}, ErrRolloutPolicy
